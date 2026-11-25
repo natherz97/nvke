@@ -213,6 +213,15 @@ var _ = DescribeTableSubtree("NVKE with backend", withNicoVMSReleaseEntries(
 		options:  nvke.Options{Provision: 10 * time.Minute, Delete: 5 * time.Minute, Poll: 5 * time.Second},
 		validate: validations{provisioningOnly: true, controlPlaneController: true, noVIPControllerScale: true, noVIPUpgrade: true},
 	}),
+	// The same single-node cluster with a kube-vip VIP, sent as controlPlaneConfig.loadBalancer.kubeVIP.vip.
+	Entry("CAPD control-plane controller with loadBalancer.kubeVIP", Ordered, ContinueOnFailure, Label("capd", "cp-controller", "load-balancer"), testSpec{
+		buildSpec: capdControlPlaneControllerSpec,
+		shape: clusterShape{
+			controlPlaneConfig: &nvke.ControlPlaneConfigSpec{DesiredCount: 1},
+		},
+		options:  nvke.Options{Provision: 10 * time.Minute, Delete: 5 * time.Minute, Poll: 5 * time.Second},
+		validate: validations{provisioningOnly: true, controlPlaneController: true, loadBalancerKubeVIP: true},
+	}),
 	// A worker-only advertised domain leaves the controller with no eligible
 	// control-plane placement. Keep this as a separate cluster so the spread and
 	// rolling-update row above retains its two eligible domains.
@@ -756,6 +765,9 @@ func tenantSubtree(resolve managementResolver) func(spec testSpec) {
 			if spec.validate.noVIPUpgrade {
 				validateNoVIPUpgradeRefused(&test)
 			}
+			if spec.validate.loadBalancerKubeVIP {
+				validateLoadBalancerKubeVIP(&test)
+			}
 			if spec.validate.controlPlaneControllerRollingUpdate {
 				validateControllerManagedControlPlaneRollingUpdate(&test)
 				if spec.validate.controlPlaneNodeLabels {
@@ -1093,6 +1105,10 @@ type validations struct {
 	// The noVIP flags add rejection checks to single-node no-VIP rows.
 	noVIPControllerScale bool
 	noVIPUpgrade         bool
+	// loadBalancerKubeVIP asserts a cluster created with
+	// controlPlaneConfig.loadBalancer.kubeVIP reports the endpoint both ways and
+	// runs kube-vip.
+	loadBalancerKubeVIP bool
 	// controlPlaneControllerRollingUpdate PATCHes the cluster-level
 	// controlPlaneConfig with a new config profile to bump the control-plane
 	// configuration revision and asserts the controller-managed control-plane
