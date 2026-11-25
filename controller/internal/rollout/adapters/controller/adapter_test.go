@@ -13,6 +13,7 @@ import (
 	"github.com/dsx-ai-factory/nvke/controller/internal/db"
 	"github.com/dsx-ai-factory/nvke/controller/internal/rollout"
 	"github.com/dsx-ai-factory/nvke/controller/internal/rollout/adapters/controller"
+	"github.com/dsx-ai-factory/nvke/controller/internal/testutil"
 )
 
 func TestNodeAdapter_RoleFromControlPlaneFlag(t *testing.T) {
@@ -43,10 +44,10 @@ func TestClusterAdapter_MappingAndDeterministicOrder(t *testing.T) {
 	cps := []db.Node{cpB, cpA}
 
 	cluster := controller.NewCluster(db.Cluster{
-		ID:                clusterID,
-		Name:              "test",
-		KubernetesVersion: "v1.30.0",
-		ControlPlaneVIP:   "10.0.0.5",
+		ID:                 clusterID,
+		Name:               "test",
+		KubernetesVersion:  "v1.30.0",
+		ControlPlaneConfig: testutil.KubeVIPControlPlaneConfig("10.0.0.5"),
 	}, all, cps, "15005")
 
 	assert.Equal(t, clusterID, cluster.ID())
@@ -84,4 +85,30 @@ func TestClusterAdapter_OIDCProvidersReturnsPinnedCopy(t *testing.T) {
 	got[0].Audiences[0] = "changed"
 	got[0].RequiredClaims["organization"] = "changed"
 	assert.Equal(t, []controllerconfig.OIDCProvider{provider}, cluster.OIDCProviders())
+}
+
+func TestClusterControlPlaneVIPIsTheAPIEndpoint(t *testing.T) {
+	tests := []struct {
+		name         string
+		loadBalancer *db.LoadBalancer
+		legacyVIP    string
+		want         string
+	}{
+		{name: "kubeVIP", loadBalancer: &db.LoadBalancer{KubeVIP: &db.KubeVIPLoadBalancer{VIP: "10.0.0.10"}}, want: "10.0.0.10"},
+		{name: "external", loadBalancer: &db.LoadBalancer{External: &db.ExternalLoadBalancer{Host: "10.0.0.20"}}, want: "10.0.0.20"},
+		{name: "firstMachineIP", loadBalancer: &db.LoadBalancer{FirstMachineIP: &db.FirstMachineIPLoadBalancer{}}},
+		{name: "no load balancer"},
+		{name: "the deprecated column alone", legacyVIP: "10.0.0.99"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dbCluster := db.Cluster{LegacyControlPlaneVIP: tt.legacyVIP}
+			dbCluster.ControlPlaneConfig.LoadBalancer = tt.loadBalancer
+
+			cluster := controller.NewCluster(dbCluster, nil, nil, "15005")
+
+			assert.Equal(t, tt.want, cluster.ControlPlaneVIP())
+		})
+	}
 }

@@ -158,7 +158,7 @@ func TestValidateCreateClusterRequestFields_ControlPlaneConfig(t *testing.T) {
 
 		err := svc.ValidateCreateClusterRequestFields(req)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "controlPlaneVIP")
+		require.Contains(t, err.Error(), "an API endpoint is required")
 	})
 
 	t.Run("accepts multiple control-plane nodes with a VIP", func(t *testing.T) {
@@ -304,11 +304,11 @@ func TestApplyClusterLevelControlPlaneSpecUpdate_DesiredCount(t *testing.T) {
 
 	newCAPICluster := func(current int, vip string) *db.Cluster {
 		return &db.Cluster{
-			ID:              uuid.New(),
-			ProviderType:    db.ProviderTypeCAPI,
-			ControlPlaneVIP: vip,
+			ID:           uuid.New(),
+			ProviderType: db.ProviderTypeCAPI,
 			ControlPlaneConfig: db.ControlPlaneConfig{
-				DesiredCount: current,
+				DesiredCount:           current,
+				ControlPlaneConfigSpec: testutil.WithKubeVIP(db.ControlPlaneConfigSpec{}, vip),
 			},
 			Nico: &db.NicoClusterProvider{
 				SiteID: uuid.Nil, // CAPI cluster avoids Forge networking lookups.
@@ -346,7 +346,7 @@ func TestApplyClusterLevelControlPlaneSpecUpdate_DesiredCount(t *testing.T) {
 			DesiredCount: &desired,
 		}, &spec)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "controlPlaneVIP")
+		require.Contains(t, err.Error(), "an API endpoint is required")
 		require.Equal(t, 3, cluster.ControlPlaneConfig.DesiredCount)
 	})
 
@@ -377,8 +377,7 @@ func TestApplyClusterLevelControlPlaneSpecUpdate_DesiredCount(t *testing.T) {
 		cluster := &db.Cluster{
 			ID:                 uuid.New(),
 			ProviderType:       db.ProviderTypeLaunchLayer,
-			ControlPlaneVIP:    "172.31.0.10",
-			ControlPlaneConfig: db.ControlPlaneConfig{DesiredCount: 1},
+			ControlPlaneConfig: db.ControlPlaneConfig{DesiredCount: 1, ControlPlaneConfigSpec: testutil.WithKubeVIP(db.ControlPlaneConfigSpec{}, "172.31.0.10")},
 		}
 		spec := db.ConfigSpecFromFull(cluster.ControlPlaneConfig)
 		desired := 3
@@ -397,8 +396,7 @@ func TestApplyClusterLevelControlPlaneSpecUpdate_DesiredCount(t *testing.T) {
 		cluster := &db.Cluster{
 			ID:                 uuid.New(),
 			ProviderType:       db.ProviderTypeLaunchLayer,
-			ControlPlaneVIP:    "172.31.0.10",
-			ControlPlaneConfig: db.ControlPlaneConfig{DesiredCount: 1},
+			ControlPlaneConfig: db.ControlPlaneConfig{DesiredCount: 1, ControlPlaneConfigSpec: testutil.WithKubeVIP(db.ControlPlaneConfigSpec{}, "172.31.0.10")},
 		}
 		spec := db.ConfigSpecFromFull(cluster.ControlPlaneConfig)
 		spec.SetLaunchLayer(db.LaunchLayerControlPlaneProvider{InstanceType: "vm200", VMProfile: "ubuntu"})
@@ -456,11 +454,10 @@ func TestApplyClusterControlPlaneConfigUpdate_RolloutRequiresVIP(t *testing.T) {
 				ProviderType:      db.ProviderTypeNico,
 				Nico:              &db.NicoClusterProvider{},
 				KubernetesVersion: "1.34.2",
-				ControlPlaneVIP:   tc.controlPlaneVIP,
 				ControlPlaneConfig: db.ControlPlaneConfig{
 					ConfigurationID:        oldConfigID,
 					DesiredCount:           1,
-					ControlPlaneConfigSpec: currentSpec,
+					ControlPlaneConfigSpec: testutil.WithKubeVIP(currentSpec, tc.controlPlaneVIP),
 				},
 			}
 			newProfile := "cfg-v2"
@@ -489,7 +486,7 @@ func TestApplyClusterControlPlaneConfigUpdate_RolloutRequiresVIP(t *testing.T) {
 			})
 			if tc.wantBadRequest {
 				require.Error(t, err)
-				assert.Contains(t, err.Error(), "controlPlaneVIP")
+				assert.Contains(t, err.Error(), "an API endpoint is required")
 				tx.AssertNotCalled(t, "CreateControlPlaneConfiguration", mock.Anything, mock.Anything)
 				return
 			}
@@ -537,8 +534,11 @@ func TestApplyClusterControlPlaneConfigUpdate_AdoptedControlPlane(t *testing.T) 
 				spec.SetNico(db.NicoControlPlaneProvider{DiskSelectionStrategy: db.DiskSelectionStrategy(api.DiskSelectionStrategyCreateSmallest)})
 				vip = ""
 			}
+			if vip != "" {
+				spec = testutil.WithKubeVIP(spec, vip)
+			}
 			cluster := &db.Cluster{
-				ID: uuid.New(), ProviderType: db.ProviderTypeNico, Nico: &db.NicoClusterProvider{}, KubernetesVersion: version, ControlPlaneVIP: vip,
+				ID: uuid.New(), ProviderType: db.ProviderTypeNico, Nico: &db.NicoClusterProvider{}, KubernetesVersion: version, LegacyControlPlaneVIP: vip,
 				ControlPlaneConfig: db.ControlPlaneConfig{ConfigurationID: configID, DesiredCount: 3, ControlPlaneConfigSpec: spec},
 			}
 			if !tc.notAdopted {
@@ -1049,7 +1049,7 @@ func TestControlPlaneVIPOverrideCreateAndScale(t *testing.T) {
 			if allow {
 				require.NoError(t, err)
 			} else {
-				require.ErrorContains(t, err, "controlPlaneVIP")
+				require.ErrorContains(t, err, "an API endpoint is required")
 			}
 			cluster := &db.Cluster{
 				ProviderType:       db.ProviderTypeCAPI,
@@ -1064,9 +1064,82 @@ func TestControlPlaneVIPOverrideCreateAndScale(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, desired, cluster.ControlPlaneConfig.DesiredCount)
 			} else {
-				require.ErrorContains(t, err, "controlPlaneVIP")
+				require.ErrorContains(t, err, "an API endpoint is required")
 				require.Equal(t, 1, cluster.ControlPlaneConfig.DesiredCount)
 			}
 		})
 	}
+}
+
+func TestValidateCreateClusterRequestFields_LoadBalancer(t *testing.T) {
+	tests := []struct {
+		name       string
+		lb         *api.LoadBalancer
+		legacyVIP  string
+		allowNoVIP bool
+		wantErr    string
+	}{
+		{name: "external counts as a VIP for three control planes", lb: externalLB("172.31.0.10")},
+		{name: "kubeVIP counts as a VIP for three control planes", lb: kubeVIPLB("172.31.0.10")},
+		{name: "legacy controlPlaneVIP still passes the gate", legacyVIP: "172.31.0.10"},
+		{name: "firstMachineIP with three control planes needs a VIP", lb: firstMachineIPLB(), wantErr: controlPlaneVIPRequiredMessage},
+		{name: "firstMachineIP is allowed with the development override", lb: firstMachineIPLB(), allowNoVIP: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := clusterService{allowControlPlaneWithoutVIP: tt.allowNoVIP}
+			err := svc.ValidateCreateClusterRequestFields(lbForgeRequest(tt.lb, tt.legacyVIP))
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestApplyClusterControlPlaneConfigUpdate_CarriesLoadBalancerForward(t *testing.T) {
+	oldConfigID := uuid.New()
+	newConfigID := uuid.New()
+	loadBalancer := &db.LoadBalancer{KubeVIP: &db.KubeVIPLoadBalancer{VIP: "172.31.0.10"}}
+	currentSpec := db.ControlPlaneConfigSpec{KubernetesVersion: "1.34.2", LoadBalancer: loadBalancer}
+	currentSpec.SetNico(db.NicoControlPlaneProvider{
+		InstanceTypePreference: []uuid.UUID{uuid.New()},
+		Release:                "os-v1",
+		ConfigProfile:          "cfg-v1",
+	})
+	cluster := &db.Cluster{
+		ID:                    uuid.New(),
+		ProviderType:          db.ProviderTypeNico,
+		Nico:                  &db.NicoClusterProvider{},
+		KubernetesVersion:     "1.34.2",
+		LegacyControlPlaneVIP: "172.31.0.10",
+		ControlPlaneConfig: db.ControlPlaneConfig{
+			ConfigurationID:        oldConfigID,
+			DesiredCount:           1,
+			ControlPlaneConfigSpec: currentSpec,
+		},
+	}
+
+	var created *db.ControlPlaneConfiguration
+	tx := &testutil.MockTx{}
+	tx.On("GetControlPlaneConfiguration", mock.Anything, oldConfigID).Return(db.ControlPlaneConfiguration{
+		ID: oldConfigID, ClusterID: cluster.ID, Config: currentSpec,
+	}, nil).Once()
+	tx.On("CreateControlPlaneConfiguration", mock.Anything, mock.MatchedBy(func(row *db.ControlPlaneConfiguration) bool {
+		created = row
+		return true
+	})).Return(db.ControlPlaneConfiguration{ID: newConfigID, ClusterID: cluster.ID}, nil).Once()
+
+	newProfile := "cfg-v2"
+	svc := clusterService{}
+	err := svc.applyClusterControlPlaneConfigUpdate(context.Background(), tx, cluster, &api.UpdateClusterControlPlaneConfig{
+		Nico: &api.NicoControlPlaneProviderUpdate{ConfigProfile: &newProfile},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, created, "the changed config profile should create a new config row")
+
+	assert.Equal(t, loadBalancer, created.Config.LoadBalancer, "the new row carries the stored load balancer unchanged")
+	assert.Equal(t, loadBalancer, cluster.ControlPlaneConfig.LoadBalancer)
+	assert.Equal(t, "172.31.0.10", cluster.LegacyControlPlaneVIP)
 }

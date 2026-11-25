@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 
 	"github.com/dsx-ai-factory/nvke/controller/api"
 	"github.com/dsx-ai-factory/nvke/controller/internal/config"
@@ -371,6 +372,88 @@ func TestDbNodePoolFromAPI_TeleportDefault(t *testing.T) {
 			nodePool, err := dbNodePoolFromAPI(req, "1.30.0")
 			require.NoError(t, err)
 			assert.Equal(t, tt.wantTeleport, nodePool.TeleportEnabled)
+		})
+	}
+}
+
+func TestDBClusterFromAPI_ControlPlaneVIPColumn(t *testing.T) {
+	tests := []struct {
+		name    string
+		req     *api.CreateClusterRequest
+		wantVIP string
+		wantErr string
+	}{
+		// The column mirrors kube-vip only: an older controller reads a value as "NVKE
+		// runs kube-vip", which is wrong for an external endpoint.
+		{name: "external leaves the column empty", req: lbForgeRequest(externalLB("172.31.0.11"), "")},
+		{name: "kubeVIP vip", req: lbForgeRequest(kubeVIPLB("172.31.0.12"), ""), wantVIP: "172.31.0.12"},
+		{name: "firstMachineIP leaves the column empty", req: lbForgeRequest(firstMachineIPLB(), "")},
+		{name: "legacy top-level field", req: lbForgeRequest(nil, "172.31.0.10"), wantVIP: "172.31.0.10"},
+		{name: "no endpoint", req: lbForgeRequest(nil, "")},
+		{name: "kubeVIP with a matching controlPlaneVIP", req: lbForgeRequest(kubeVIPLB("172.31.0.12"), "172.31.0.12"), wantVIP: "172.31.0.12"},
+		{name: "external with a matching controlPlaneVIP leaves the column empty", req: lbForgeRequest(externalLB("172.31.0.11"), "172.31.0.11")},
+		{name: "both set and different", req: lbForgeRequest(kubeVIPLB("172.31.0.12"), "172.31.0.10"), wantErr: "must equal the address"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cluster, err := DBClusterFromAPI(tt.req)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantVIP, cluster.LegacyControlPlaneVIP)
+		})
+	}
+}
+
+func TestAPIClusterFromDB_EndpointFields(t *testing.T) {
+	newCluster := func(vip string, lb *db.LoadBalancer) *db.Cluster {
+		return &db.Cluster{
+			ID:                    uuid.New(),
+			ProviderType:          db.ProviderTypeCAPI,
+			LegacyControlPlaneVIP: vip,
+			ControlPlaneConfig: db.ControlPlaneConfig{
+				DesiredCount:           1,
+				ControlPlaneConfigSpec: db.ControlPlaneConfigSpec{LoadBalancer: lb},
+			},
+		}
+	}
+
+	tests := []struct {
+		name         string
+		legacyVIP    string
+		loadBalancer *db.LoadBalancer
+		wantVIP      *string // controlPlaneVIP means a kube-vip VIP, so only kubeVIP reports it
+		wantLB       *api.LoadBalancer
+	}{
+		{
+			name:         "kubeVIP returns both",
+			legacyVIP:    "172.31.0.12",
+			loadBalancer: &db.LoadBalancer{KubeVIP: &db.KubeVIPLoadBalancer{VIP: "172.31.0.12"}},
+			wantVIP:      ptr.To("172.31.0.12"),
+			wantLB:       kubeVIPLB("172.31.0.12"),
+		},
+		{
+			name:         "external returns only loadBalancer",
+			loadBalancer: &db.LoadBalancer{External: &db.ExternalLoadBalancer{Host: "172.31.0.11"}},
+			wantLB:       externalLB("172.31.0.11"),
+		},
+		{
+			name:         "firstMachineIP returns only loadBalancer",
+			loadBalancer: &db.LoadBalancer{FirstMachineIP: &db.FirstMachineIPLoadBalancer{}},
+			wantLB:       firstMachineIPLB(),
+		},
+		{name: "the deprecated column alone is never reported", legacyVIP: "172.31.0.10"},
+		{name: "no endpoint reports neither"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := APIClusterFromDB(newCluster(tt.legacyVIP, tt.loadBalancer))
+			assert.Equal(t, tt.wantVIP, got.ControlPlaneVIP)
+			require.NotNil(t, got.ControlPlaneConfig)
+			assert.Equal(t, tt.wantLB, got.ControlPlaneConfig.LoadBalancer)
 		})
 	}
 }
