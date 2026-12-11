@@ -284,6 +284,7 @@ applies every file in `infra.nico.releases`.
 | `cluster.etcdEncryption` | bool | no | Encrypt the Kubernetes API's etcd data at rest. Defaults to `true`. Decided at bootstrap only: a cluster built with it `false` cannot be encrypted afterwards. See below. |
 | `cluster.kubeletConfig.systemReservedMemory` | string | no | e.g. `16Gi`. |
 | `cluster.oidcProviders` | list | no | OIDC providers for site cluster. Cannot be modified afterwards. Ignored when absent. Rejected when `cluster.k8sVersion` is older than `1.34.0`. Each entry needs `name`, `issuerURL`, `audiences`, `usernameClaim`, `usernamePrefix`, and `caBundle` (inline PEM). Optional: `groupsClaim`, `groupsPrefix`, `requiredClaims`, `discoveryURL`.|
+| `cluster.hostCustomization.preBootstrap` | map | no | Files written and commands run on each control-plane node before kubeadm starts. A change reaches control-plane nodes created after it. See below. |
 | `spire.upstreamCA` | bool | no | `true` when the site's SPIRE chains to a CA you bring. Every `bootstrap site`, `validate sitespec` and install run then requires `NVKECTL_SPIRE_CA_CERT_FILE` and `NVKECTL_SPIRE_CA_KEY_FILE`, and the variables are refused without it. See "The SPIRE CA". |
 | `spire.trustDomain` | string | no | SPIFFE trust domain, shared by the bootstrap and the controller stack install. Set it once, before the bootstrap, or leave it unset: both then use `nvkectl-bootstrap.nke.local`, and the install says so. A bootstrap run with `NVKECTL_BOOTSTRAP_CLUSTER_NAME` set derives another, so set it then. |
 
@@ -497,6 +498,35 @@ discoveryURL: https://identity.example.com/.well-known/openid-configuration
 ```
 
 The discovery document's `issuer` and the token's `iss` must still match `issuerURL`.
+
+## Host customization
+
+`cluster.hostCustomization.preBootstrap` writes files and runs commands on each control-plane node before kubeadm runs. `bootstrap site` copies it into the create request's `controlPlaneConfig.hostCustomization`. The node agent writes the files first, then runs the commands in order as root. The first failure stops that node's bootstrap. The commands run again on a retry, so they must be idempotent.
+
+| Field | Required | Description                                                                                                                                                                                                                                                                                                                                                                  |
+|---|---|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `files` | no | At most 32 files, with distinct absolute paths.                                                                                                                                                                                                                                                                                                                              |
+| `files[].path` | yes | Absolute path, up to 512 characters. A path NVKE writes itself is rejected. |
+| `files[].content` | yes | The file's contents, up to 10240 characters.                                                                                                                                                                                                                                                                                                                                 |
+| `files[].owner` | yes | Written as `user:group`.                                                                                                                                                                                                                                                                                                                                                     |
+| `files[].permissions` | yes | Octal mode permission.                                                                                                                                                                                                                                                                                                                                                       |
+| `commands` | no | At most 32 commands, each 1 to 4096 characters.                                                                                                                                                                                                                                                                                                                              |
+
+Example `cluster.hostCustomization`:
+
+```yaml
+cluster:
+  hostCustomization:
+    preBootstrap:
+      files:
+        - path: /etc/nvke-e2e/host-customization.conf
+          content: "test-stage=written\n"
+          owner: root:root
+          permissions: "0644"
+      commands:
+        - "sed -i 's/test-stage=written/test-stage=edited/' /etc/nvke-e2e/host-customization.conf"
+```
+File content, commands and command output are not redacted. The cluster API returns the content and the commands to any caller that can read the cluster, the control-plane config history records the commands and each file's path, owner and permissions but not its content, and the controller and node agent logs show the content, the commands and the output. Do not put secrets in a file or a command, or let a command print them. A failed command's text and its output, cut at 16 KiB, appear in the node's provisioning message.
 
 ## etcd encryption at rest
 
