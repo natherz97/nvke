@@ -292,7 +292,7 @@ func TestPublishHelpListsEveryFlag(t *testing.T) {
 	exit, stdout, stderr := fx.run(context.Background(), []string{"nvke-os", "publish", "--help"})
 
 	require.Equal(t, 0, exit, "stderr=%q", stderr)
-	for _, flag := range []string{"--debs", "--out", "--version", "--arch", "--packages-dir", "--k8s-versions", "--calico-versions", "--ovn-streams", "--lock", "--cache", "--format"} {
+	for _, flag := range []string{"--debs", "--out", "--version", "--arch", "--packages-dir", "--k8s-versions", "--calico-versions", "--without-calico", "--ovn-streams", "--lock", "--cache", "--format"} {
 		require.Contains(t, stdout, flag)
 	}
 }
@@ -318,6 +318,7 @@ func TestPublishUsage(t *testing.T) {
 		usageCase{"bad --arch", func(fx *publishFixture) []string { return setFlag(fx.args(), "--arch", "x86_64") }},
 		usageCase{"bad --format", func(fx *publishFixture) []string { return fx.args("--format", "yaml") }},
 		usageCase{"a stray argument", func(fx *publishFixture) []string { return fx.args("extra") }},
+		usageCase{"conflicting Calico flags", func(fx *publishFixture) []string { return fx.args("--without-calico", "--calico-versions", "0.81.1") }},
 		usageCase{"--cache without --lock", func(fx *publishFixture) []string { return fx.args("--cache", fx.out+"-cache") }},
 	)
 
@@ -649,6 +650,17 @@ func TestPublishErrors(t *testing.T) {
 	}
 }
 
+// staleLockYAML is lockYAML with spire-agent, which our debs hold, locked from
+// Ubuntu; it fails if lockYAML no longer has the entry it replaces.
+func staleLockYAML(t *testing.T, archive, sum string) string {
+	t.Helper()
+	lock := lockYAML(archive, sum)
+	ours := "{name: spire-agent, arch: amd64, origin: lock/spire-agent}"
+	require.Contains(t, lock, ours)
+	return strings.Replace(lock, ours,
+		`{name: spire-agent, arch: amd64, version: "1", origin: ubuntu, size: 1, sha256: "`+sum+`", filename: pool/spire-agent.deb}`, 1)
+}
+
 // lockYAML is a lock that lists the fixture's amd64 main debs and one Ubuntu
 // package, bash, served from archive with the given sha256.
 func lockYAML(archive, sum string) string {
@@ -688,6 +700,7 @@ func TestPublishLock(t *testing.T) {
 	}{
 		{name: "the locked set", lock: lockYAML(srv.URL, good)},
 		{name: "a checksum mismatch", lock: lockYAML(srv.URL, strings.Repeat("0", 64)), wantExit: 47, wantCode: "NVKE-OS-E-CHECKSUM"},
+		{name: "a stale lock", lock: staleLockYAML(t, srv.URL, good), wantExit: 41, wantCode: "NVKE-OS-E-LOCK-STALE"},
 		{name: "a missing lock", wantExit: 48, wantCode: "NVKE-OS-E-INPUT-MISSING"},
 		{name: "a lock of another kind", lock: "apiVersion: nvke.dev/v1\nkind: Release\n", wantExit: 44, wantCode: "NVKE-OS-E-LOCK-SCHEMA"},
 		{name: "an Ubuntu entry without a sha256", lock: lockYAML(srv.URL, ""), wantExit: 44, wantCode: "NVKE-OS-E-LOCK-SCHEMA"},
@@ -721,4 +734,55 @@ func TestPublishLock(t *testing.T) {
 			require.Equal(t, []string{"bash", "nvke-agent", "nvke-cni-calico-manifests-0.81.1", "nvke-cni-calico-manifests-0.82.1", "spire-agent"}, main)
 		})
 	}
+}
+
+func TestPublishWithoutCalico(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		for _, locked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/locked=%t", arch, locked), func(t *testing.T) {
+				pkgs := slices.DeleteFunc(slices.Clone(allCatalog), func(p string) bool { return strings.HasPrefix(p, "nvke-cni-calico-") })
+				fx := newPublishFixture(t, slices.Concat(mainDebs(arch), catalogDebs(arch, pkgs)), fakes{})
+				require.NoError(t, os.RemoveAll(filepath.Join(fx.packagesDir, "cni-calico")))
+				args := fx.args("--without-calico")
+				if locked {
+					lock := filepath.Join(t.TempDir(), "lock.yaml")
+					content := fmt.Sprintf("apiVersion: nvke.dev/v1\nkind: Lock\ninputs:\n  ubuntu: {archive: https://example.invalid, snapshot: '20260101T000000Z'}\npackages:\n  %s:\n    - {name: nvke-agent, arch: %s, origin: local/nvke}\n    - {name: spire-agent, arch: %s, origin: local/nvke}\n", arch, arch, arch)
+					require.NoError(t, os.WriteFile(lock, []byte(content), 0o644))
+					args = append(args, "--lock", lock)
+				}
+				exit, stdout, stderr := fx.run(context.Background(), setFlag(args, "--arch", arch))
+				require.Equal(t, 0, exit, "stdout=%q stderr=%q", stdout, stderr)
+				require.Equal(t, wantDebs(fx.debs, catalogDebs(arch, pkgs)...), fx.engine.Added["kubernetes"])
+				require.Equal(t, wantDebs(fx.debs, mainDebs(arch)...), fx.engine.Added["main"])
+			})
+		}
+	}
+}
+
+func TestPublishWithoutCalicoRejectsLockedCalico(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		for _, component := range []string{"", ", component: kubernetes"} {
+			t.Run(arch+component, func(t *testing.T) {
+				fx := newPublishFixture(t, allDebs(arch), fakes{})
+				lock := filepath.Join(t.TempDir(), "lock.yaml")
+				content := fmt.Sprintf("apiVersion: nvke.dev/v1\nkind: Lock\ninputs:\n  ubuntu: {archive: https://example.invalid, snapshot: '20260101T000000Z'}\npackages:\n  %s:\n    - {name: nvke-cni-calico-manifests-0.81.1, arch: %s, origin: lock/cni-calico%s}\n", arch, arch, component)
+				require.NoError(t, os.WriteFile(lock, []byte(content), 0o644))
+				exit, stdout, stderr := fx.run(context.Background(), setFlag(fx.args("--without-calico", "--lock", lock), "--arch", arch))
+				require.Equal(t, 11, exit, "stdout=%q stderr=%q", stdout, stderr)
+				require.Contains(t, stderr, "NVKE-OS-E-INPUT")
+				require.Contains(t, stderr, "Calico excluded but lock contains nvke-cni-calico-manifests-0.81.1")
+				require.Nil(t, fx.engine)
+				_, err := os.Lstat(fx.out)
+				require.ErrorIs(t, err, fs.ErrNotExist)
+			})
+		}
+	}
+}
+
+func TestPublishWithoutCalicoRejectsDeb(t *testing.T) {
+	fx := newPublishFixture(t, allDebs("amd64"), fakes{})
+	exit, stdout, stderr := fx.run(context.Background(), fx.args("--without-calico"))
+	require.Equal(t, 11, exit, "stdout=%q stderr=%q", stdout, stderr)
+	require.Contains(t, stderr, "NVKE-OS-E-INPUT")
+	require.Nil(t, fx.engine)
 }

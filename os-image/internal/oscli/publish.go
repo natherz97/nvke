@@ -85,6 +85,7 @@ func publishCommand(deps publish.Deps) *cli.Command {
 			&cli.StringFlag{Name: "arch", Usage: "architecture to publish: amd64 or arm64 (required)"},
 			&cli.StringFlag{Name: "packages-dir", Usage: "directory holding the stream locks, os-image/packages (required)"},
 			&cli.StringFlag{Name: "k8s-versions", Usage: "Kubernetes streams to publish, separated by spaces or commas (default: every lock)"},
+			&cli.BoolFlag{Name: "without-calico", Usage: "exclude Calico; conflicts with nonempty --calico-versions and Calico packages"},
 			&cli.StringFlag{Name: "calico-versions", Usage: "Calico streams to publish, separated by spaces or commas (default: every lock)"},
 			&cli.StringFlag{Name: "ovn-streams", Usage: "OVN-Kubernetes streams to publish, separated by spaces or commas (default: every lock)"},
 			&cli.StringFlag{Name: "lock", Usage: "release lock; main then holds exactly its set for --arch, Ubuntu packages fetched from its snapshot"},
@@ -107,6 +108,9 @@ func publishCommand(deps publish.Deps) *cli.Command {
 				return oserr.New(oserr.CodeUsage, "--format must be text or json, got %q", format)
 			}
 
+			if c.Bool("without-calico") && len(listFlag(c, "calico-versions")) > 0 {
+				return oserr.New(oserr.CodeUsage, "--without-calico conflicts with --calico-versions")
+			}
 			if c.String("cache") != "" && c.String("lock") == "" {
 				return oserr.New(oserr.CodeUsage, "--cache needs --lock")
 			}
@@ -134,9 +138,10 @@ func publishCommand(deps publish.Deps) *cli.Command {
 				Arch:        c.String("arch"),
 				PackagesDir: c.String("packages-dir"),
 				Streams: catalog.Streams{
-					Kubernetes: listFlag(c, "k8s-versions"),
-					Calico:     listFlag(c, "calico-versions"),
-					OVN:        listFlag(c, "ovn-streams"),
+					Kubernetes:    listFlag(c, "k8s-versions"),
+					Calico:        listFlag(c, "calico-versions"),
+					OVN:           listFlag(c, "ovn-streams"),
+					WithoutCalico: c.Bool("without-calico"),
 				},
 				Lock:  l,
 				Cache: c.String("cache"),
@@ -165,6 +170,8 @@ func publishError(ctx context.Context, err error) error {
 	switch {
 	case ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
 		return oserr.Wrap(oserr.CodeTimeout, err, "publish canceled")
+	case errors.Is(err, publish.ErrStaleLock):
+		return oserr.Wrap(oserr.CodeLockStale, err, "the lock does not match the debs")
 	case errors.Is(err, publish.ErrChecksum):
 		return oserr.Wrap(oserr.CodeChecksum, err, "a deb does not match the lock")
 	case errors.Is(err, publish.ErrUnavailable):

@@ -1,0 +1,370 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Example CreateClusterRequest for a local CAPD cluster whose API endpoint is an
+# external load balancer (controlPlaneConfig.loadBalancer.external). NVKE does not
+# configure the endpoint in this mode. Two static pods, written onto each
+# control-plane node by hostCustomization, provide it:
+#
+#   kube-vip  puts the VIP on the loopback and announces it to the local FRR
+#   frr       the only BGP speaker that talks to the peer (the DPU on a real site)
+#
+# Usage: nvkectl create cluster -f examples/capd-external-lb-cluster.yaml
+#
+# Prerequisites:
+#   - tilt up running with CAPD enabled, and the bgp-containers provider (the BGP
+#     peer the node FRR talks to: AS 4294967000, accepting remote AS 65100)
+#   - nvkectl config set-site --url http://localhost:8080
+#   - an NVKE controller and node agent that support hostCustomization
+#
+# PLACEHOLDERS
+# Every value that can differ between clusters or nodes is written as @NAME@ in
+# the files below. The command at the end of hostCustomization replaces all of
+# them on each node, so it is the only place to edit. It has three blocks:
+#
+#   Same everywhere: reusable across clusters.
+#     @FRR_LOCAL_ADDRESS@      the address kube-vip and MetalLB connect to; FRR
+#                              listens on every address, so frr.conf never names it
+#     @KUBE_VIP_LOCAL_ADDRESS@ the source address kube-vip connects from. Each
+#                              client needs its own, because FRR tells clients
+#                              apart by source address and a client that connects to
+#                              127.0.0.1 would otherwise use 127.0.0.1 as its source
+#     @METALLB_LOCAL_ADDRESS@  the source address MetalLB would connect from
+#     @KUBE_VIP_LOCAL_ASN@     ASN of kube-vip. With remote-as external, any ASN
+#                              that differs from @FRR_LOCAL_ASN@
+#     @FRR_IMAGE@              FRR image
+#     @KUBE_VIP_IMAGE@         kube-vip image, as in agent/internal/agent/kube_vip.go
+#
+#   Per cluster: the same on every node of one cluster.
+#     @VIP@                    the API endpoint address. It must equal
+#                              controlPlaneConfig.loadBalancer.external.host below
+#     @FRR_LOCAL_ASN@          ASN of the node FRR
+#
+#   Per node: discovered on the node.
+#     @NODE_IP@                the node's IP
+#     @FRR_PEER_ADDRESS@       the address of the peer FRR talks to: the node's
+#                              default gateway, as the node agent chooses it for
+#                              kube-vip
+#     @FRR_PEER_ASN@           that peer's ASN, looked up from the node IP
+
+name: my-cluster-ext
+controlPlaneKubernetesVersion: 1.36.3
+cniPlugin: ovn-kubernetes
+etcdEncrypted: false
+
+controlPlaneConfig:
+  desiredCount: 3
+  systemReservedMemory: "1Gi"
+  loadBalancer:
+    external:
+      host: 172.31.1.250     # must equal VIP in the command below
+  hostCustomization:
+    preBootstrap:
+      files:
+        # ---- kube-vip: static pod and helper file ----
+        #
+        # The manifests go straight into the manifests directory. That is safe
+        # because preBootstrap runs before kubeadm starts the kubelet, so no static
+        # pod is read until the command below has filled in the placeholders.
+        #
+        # Mirrors the pod the node agent renders for kube-vip in
+        # agent/internal/agent/kube_vip.go: the same credential-less kubeconfig,
+        # health check and VIP-on-loopback settings. Only the BGP session differs:
+        # kube-vip peers with the local FRR instead of with the peer directly.
+        - path: /etc/kubernetes/manifests/kube-vip.yaml
+          owner: root:root
+          permissions: "0644"
+          content: |
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: kube-vip
+              namespace: kube-system
+              annotations:
+                scheduler.alpha.kubernetes.io/critical-pod: ""
+              labels:
+                component: kube-vip
+                tier: control-plane
+            spec:
+              automountServiceAccountToken: false
+              hostNetwork: true
+              hostAliases:
+                - ip: 127.0.0.1
+                  hostnames: ["kubernetes"]
+              # kube-vip adds the VIP to lo when it starts. On a joining node that
+              # would make kubeadm's etcd-join, which lists the etcd pods through the
+              # VIP, reach this node's own apiserver, which cannot answer until
+              # etcd-join finishes. So kube-vip waits until the local apiserver is
+              # ready. The FRR image is already on the node and its busybox wget
+              # honours SSL_CERT_FILE, so the cluster CA is verified.
+              initContainers:
+                - name: wait-apiserver-ready
+                  image: "@FRR_IMAGE@"
+                  imagePullPolicy: IfNotPresent
+                  command:
+                    - /bin/sh
+                    - -c
+                    - until wget -q -O /dev/null -T 3 https://@NODE_IP@:6443/readyz; do sleep 2; done
+                  env:
+                    - {name: SSL_CERT_FILE, value: /etc/kubernetes/pki/ca.crt}
+                  volumeMounts:
+                    - {name: health-check-ca, mountPath: /etc/kubernetes/pki/ca.crt, readOnly: true}
+              containers:
+                - name: kube-vip
+                  image: "@KUBE_VIP_IMAGE@"
+                  imagePullPolicy: IfNotPresent
+                  args: ["manager"]
+                  env:
+                    - {name: vip_arp, value: "false"}
+                    - {name: port, value: "6443"}
+                    - name: vip_nodename
+                      valueFrom:
+                        fieldRef:
+                          fieldPath: spec.nodeName
+                    - {name: vip_interface, value: lo}
+                    - {name: vip_cidr, value: "32"}
+                    - {name: dns_mode, value: first}
+                    - {name: cp_enable, value: "true"}
+                    - {name: cp_namespace, value: kube-system}
+                    - {name: svc_enable, value: "false"}
+                    - {name: svc_leasename, value: plndr-svcs-lock}
+                    - {name: bgp_enable, value: "true"}
+                    - {name: address, value: "@VIP@"}
+                    - {name: bgp_peeraddress, value: "@FRR_LOCAL_ADDRESS@"}
+                    - {name: bgp_peeras, value: "@FRR_LOCAL_ASN@"}
+                    - {name: bgp_as, value: "@KUBE_VIP_LOCAL_ASN@"}
+                    - {name: bgp_routerid, value: "@NODE_IP@"}
+                    - {name: bgp_sourceip, value: "@KUBE_VIP_LOCAL_ADDRESS@"}
+                    - {name: prometheus_server, value: ":2112"}
+                    - {name: control_plane_health_check_address, value: "https://@NODE_IP@:6443/readyz"}
+                    - {name: control_plane_health_check_period_seconds, value: "5"}
+                    - {name: control_plane_health_check_timeout_seconds, value: "10"}
+                    - {name: control_plane_health_check_failure_threshold, value: "3"}
+                    - {name: control_plane_health_check_ca_path, value: /etc/kubernetes/pki/ca.crt}
+                  resources:
+                    requests: {cpu: 50m, memory: 64Mi}
+                    limits: {memory: 128Mi}
+                  securityContext:
+                    allowPrivilegeEscalation: false
+                    seccompProfile: {type: RuntimeDefault}
+                    capabilities:
+                      add: ["NET_ADMIN", "NET_RAW"]
+                  volumeMounts:
+                    - {name: kubeconfig, mountPath: /etc/kubernetes/admin.conf, readOnly: true}
+                    - {name: health-check-ca, mountPath: /etc/kubernetes/pki/ca.crt, readOnly: true}
+              volumes:
+                - name: kubeconfig
+                  hostPath: {path: /etc/nvke-lb/kube-vip.conf, type: File}
+                - name: health-check-ca
+                  hostPath: {path: /etc/kubernetes/pki/ca.crt, type: File}
+        # The kubeconfig kube-vip mounts. It has no credentials, as in the agent.
+        - path: /etc/nvke-lb/kube-vip.conf
+          owner: root:root
+          permissions: "0644"
+          content: |
+            apiVersion: v1
+            kind: Config
+            clusters:
+              - name: kube-vip
+                cluster:
+                  server: https://kubernetes:6443
+                  certificate-authority: /etc/kubernetes/pki/ca.crt
+            users:
+              - name: kube-vip
+                user: {}
+            contexts:
+              - name: kube-vip
+                context: {cluster: kube-vip, user: kube-vip}
+            current-context: kube-vip
+
+        # ---- FRR: static pod and helper files ----
+        #
+        # The node FRR holds the single session with the peer; kube-vip peers with
+        # it over loopback.
+        - path: /etc/kubernetes/manifests/frr.yaml
+          owner: root:root
+          permissions: "0644"
+          content: |
+            apiVersion: v1
+            kind: Pod
+            metadata:
+              name: frr
+              namespace: kube-system
+            spec:
+              hostNetwork: true
+              priorityClassName: system-node-critical
+              containers:
+                - name: frr
+                  image: "@FRR_IMAGE@"
+                  imagePullPolicy: IfNotPresent
+                  securityContext:
+                    capabilities:
+                      add: ["NET_ADMIN", "NET_RAW", "SYS_ADMIN"]
+                  volumeMounts:
+                    - name: frr-conf
+                      mountPath: /etc/frr
+              volumes:
+                - name: frr-conf
+                  hostPath:
+                    path: /etc/kubernetes/frr
+                    type: Directory
+        - path: /etc/kubernetes/frr/daemons
+          owner: root:root
+          permissions: "0644"
+          content: |
+            bgpd=yes
+            ospfd=no
+            ospf6d=no
+            ripd=no
+            ripngd=no
+            isisd=no
+            pimd=no
+            ldpd=no
+            nhrpd=no
+            eigrpd=no
+            babeld=no
+            sharpd=no
+            pbrd=no
+            bfdd=no
+            fabricd=no
+            vrrpd=no
+            pathd=no
+            vtysh_enable=yes
+            zebra_options="  -A 127.0.0.1"
+            bgpd_options="   -A 127.0.0.1"
+        # An empty vtysh.conf. The content is a comment line, in case the API does
+        # not accept an empty file.
+        - path: /etc/kubernetes/frr/vtysh.conf
+          owner: root:root
+          permissions: "0644"
+          content: |
+            !
+        # The MetalLB neighbor is for MetalLB, which this example does not run; it
+        # is kept so the file matches a node that does.
+        #
+        # kube-vip and MetalLB peer over 127.x.x.x, which FRR treats as a reserved
+        # range and leaves out of its interface addresses. Both of these are needed:
+        #   allow-reserved-ranges        FRR otherwise cannot tell which interface
+        #                                the connection from 127.0.0.2 arrives on,
+        #                                and resets it
+        #   disable-connected-check      (per neighbor) FRR otherwise marks the routes
+        #                                the neighbor announces invalid, because
+        #                                their next hop (127.0.0.2) is not on an
+        #                                attached network, and never advertises them
+        - path: /etc/kubernetes/frr/frr.conf
+          owner: root:root
+          permissions: "0644"
+          content: |
+            allow-reserved-ranges
+            route-map DENY_ALL deny 10
+            ip protocol bgp route-map DENY_ALL
+            router bgp @FRR_LOCAL_ASN@
+             bgp router-id @NODE_IP@
+             no bgp ebgp-requires-policy
+             bgp allow-martian-nexthop
+             neighbor @FRR_PEER_ADDRESS@ remote-as @FRR_PEER_ASN@
+             neighbor @KUBE_VIP_LOCAL_ADDRESS@ remote-as external
+             neighbor @KUBE_VIP_LOCAL_ADDRESS@ passive
+             neighbor @KUBE_VIP_LOCAL_ADDRESS@ disable-connected-check
+             neighbor @METALLB_LOCAL_ADDRESS@ remote-as external
+             neighbor @METALLB_LOCAL_ADDRESS@ passive
+             neighbor @METALLB_LOCAL_ADDRESS@ disable-connected-check
+      commands:
+        # Fills in every @NAME@ placeholder in the files above.
+        - |
+          set -eu
+
+          # --- Same everywhere: reusable across clusters. ---
+          FRR_LOCAL_ADDRESS=127.0.0.1
+          KUBE_VIP_LOCAL_ADDRESS=127.0.0.2
+          METALLB_LOCAL_ADDRESS=127.0.0.3
+          # Any ASN that differs from FRR_LOCAL_ASN.
+          KUBE_VIP_LOCAL_ASN=65101
+          # The ASN MetalLB connects to FRR with, for example 65102. It is set in
+          # MetalLB's own BGPPeer, so nothing here uses it.
+          # METALLB_LOCAL_ASN=65102
+          FRR_IMAGE=quay.io/frrouting/frr:10.3.4
+          KUBE_VIP_IMAGE=ghcr.io/kube-vip/kube-vip:v1.2.4@sha256:dde4c0669d9058c74c69c0bc2f0122e26900e1e4b913c03577cb6e4e28083079
+
+          # --- Per cluster: edit these for each cluster. ---
+          VIP=172.31.1.250
+          FRR_LOCAL_ASN=65100
+
+          # --- Per node: discovered on the node. ---
+          # The node agent gets the node IP from the controller; a command has no
+          # controller, so this reads the source address of the default route.
+          NODE_IP=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
+          # The peer is the default gateway, which is how the node agent picks the
+          # peer for kube-vip. Locally that is the bgp-containers FRR.
+          FRR_PEER_ADDRESS=$(ip -4 route show default | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -1)
+          # The peer's ASN: a node listed here uses its entry, any other node uses
+          # the last arm. Locally every node has the same peer ASN. On a real site,
+          # switch to the metadata service, as the node agent does.
+          case "$NODE_IP" in
+            # 172.18.0.2) FRR_PEER_ASN=4268054041 ;;
+            *) FRR_PEER_ASN=4294967000 ;;
+            # *) FRR_PEER_ASN=$(curl -fsS --max-time 30 http://169.254.169.254:7777/latest/meta-data/asn) ;;
+          esac
+
+          # --- Fill in the placeholders. ---
+          sed -i \
+            -e "s|@FRR_LOCAL_ADDRESS@|$FRR_LOCAL_ADDRESS|g" \
+            -e "s|@KUBE_VIP_LOCAL_ADDRESS@|$KUBE_VIP_LOCAL_ADDRESS|g" \
+            -e "s|@METALLB_LOCAL_ADDRESS@|$METALLB_LOCAL_ADDRESS|g" \
+            -e "s|@KUBE_VIP_LOCAL_ASN@|$KUBE_VIP_LOCAL_ASN|g" \
+            -e "s|@FRR_IMAGE@|$FRR_IMAGE|g" \
+            -e "s|@KUBE_VIP_IMAGE@|$KUBE_VIP_IMAGE|g" \
+            -e "s|@VIP@|$VIP|g" \
+            -e "s|@FRR_LOCAL_ASN@|$FRR_LOCAL_ASN|g" \
+            -e "s|@NODE_IP@|$NODE_IP|g" \
+            -e "s|@FRR_PEER_ADDRESS@|$FRR_PEER_ADDRESS|g" \
+            -e "s|@FRR_PEER_ASN@|$FRR_PEER_ASN|g" \
+            /etc/kubernetes/manifests/kube-vip.yaml \
+            /etc/kubernetes/manifests/frr.yaml \
+            /etc/kubernetes/frr/frr.conf
+  infra:
+    preKubeadmCommands:
+      - "mkdir -p /run/cluster-api"
+      - "echo success > /run/cluster-api/bootstrap-success.complete"
+    machineTemplate:
+      apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+      kind: DockerMachineTemplate
+      spec:
+        template:
+          spec:
+            customImage: cwe-capd-kindest-node:local
+            extraMounts:
+              - containerPath: /var/run/docker.sock
+                hostPath: /var/run/docker.sock
+
+nodePools:
+  - name: worker
+    nodeNamePrefix: w
+    desiredNodeCount: 1
+    controlPlane: false
+    systemReservedMemory: "1Gi"
+    autoProvisionDisabled: false
+    autoModeDisabled: false
+    recycleBudget: 0
+    infra:
+      preKubeadmCommands:
+        - "mkdir -p /run/cluster-api"
+        - "echo success > /run/cluster-api/bootstrap-success.complete"
+      machineTemplate:
+        apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+        kind: DockerMachineTemplate
+        spec:
+          template:
+            spec:
+              customImage: cwe-capd-kindest-node:local
+              extraMounts:
+                - containerPath: /var/run/docker.sock
+                  hostPath: /var/run/docker.sock
+
+infra:
+  cluster:
+    apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+    kind: DockerCluster
+    metadata:
+      name: my-cluster-ext
+    spec: {}

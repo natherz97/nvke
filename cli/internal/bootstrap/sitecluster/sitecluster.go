@@ -67,6 +67,7 @@ func ClusterRequest(inv *sitespec.SiteSpec) (api.CreateClusterJSONRequestBody, e
 			Infra: &api.InfraControlPlaneProvider{
 				MachineTemplate: provisionedMachineTemplate(),
 			},
+			HostCustomization: hostCustomization(inv.Cluster.HostCustomization),
 		},
 		Infra: &api.InfraClusterProvider{
 			Cluster: provisionedCluster(inv.ClusterName, hosts),
@@ -109,10 +110,28 @@ func nicoClusterRequest(inv *sitespec.SiteSpec) (api.CreateClusterJSONRequestBod
 			DesiredCount:         n.ControlPlane.Count,
 			SystemReservedMemory: inv.Cluster.KubeletConfig.SystemReservedMemory,
 			Nico:                 &n.ControlPlane.NicoControlPlaneProviderCreate,
+			HostCustomization:    hostCustomization(inv.Cluster.HostCustomization),
 		},
 	}
 	applySharedSettings(&req, inv)
 	return req, nil
+}
+
+// hostCustomization returns the site spec's hostCustomization as the request's block
+func hostCustomization(hc *sitespec.HostCustomization) *api.HostCustomization {
+	if hc == nil || hc.PreBootstrap == nil || (len(hc.PreBootstrap.Files) == 0 && len(hc.PreBootstrap.Commands) == 0) {
+		return nil
+	}
+	step := &api.HostCustomizationStep{Commands: append([]string(nil), hc.PreBootstrap.Commands...)}
+	for _, file := range hc.PreBootstrap.Files {
+		step.Files = append(step.Files, api.HostCustomizationFile{
+			Path:        file.Path,
+			Content:     file.Content,
+			Owner:       file.Owner,
+			Permissions: file.Permissions,
+		})
+	}
+	return &api.HostCustomization{PreBootstrap: step}
 }
 
 // applySharedSettings sets the request fields that mean the same thing whichever
